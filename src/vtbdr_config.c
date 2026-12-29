@@ -26,14 +26,21 @@ static bool eq_ci_slice(const char *s, size_t len, const char *lit) {
 static bool parse_u32_slice(const char *s, size_t len, uint32_t *out) {
     if (len == 0u) return false;
     uint32_t v = 0u;
-    bool any = false;
     for (size_t i = 0; i < len; ++i) {
         if (s[i] < '0' || s[i] > '9') return false;
-        v = v * 10u + (uint32_t)(s[i] - '0');
-        any = true;
+        uint32_t d = (uint32_t)(s[i] - '0');
+        if (v > (UINT32_MAX - d) / 10u) {
+            v = UINT32_MAX;
+        } else {
+            v = v * 10u + d;
+        }
     }
-    if (any) *out = v;
-    return any;
+    *out = v;
+    return true;
+}
+
+static uint16_t clamp_u16(uint32_t v) {
+    return (v > 65535u) ? 65535u : (uint16_t)v;
 }
 
 static bool parse_bool_slice(const char *s, size_t len) {
@@ -124,7 +131,6 @@ uint32_t vtbdr_config_parse_ini(VtbdrConfig *cfg, const char *text, size_t len) 
                 uint32_t idx = 0u;
                 if (parse_u32_slice(sname + 5u, slen - 5u, &idx) && idx < VTBDR_MAX_PASS_RULES) {
                     section = (int)idx;
-                    cfg->rules[idx].active = true;
                 } else {
                     section = -2;
                 }
@@ -158,7 +164,7 @@ uint32_t vtbdr_config_parse_ini(VtbdrConfig *cfg, const char *text, size_t len) 
                 cfg->enabled = parse_bool_slice(v, vl);
                 applied++;
             } else if (eq_ci_slice(k, kl, "target_fps") && parse_u32_slice(v, vl, &num)) {
-                cfg->target_fps = (uint16_t)num;
+                cfg->target_fps = clamp_u16(num);
                 applied++;
             } else if (eq_ci_slice(k, kl, "force_strip_msaa")) {
                 cfg->force_strip_msaa = parse_bool_slice(v, vl);
@@ -178,36 +184,46 @@ uint32_t vtbdr_config_parse_ini(VtbdrConfig *cfg, const char *text, size_t len) 
             }
         } else {
             VtbdrPassRule *r = &cfg->rules[section];
+            bool matched_key = true;
             if (eq_ci_slice(k, kl, "match_min_w") && parse_u32_slice(v, vl, &num)) {
-                r->match_min_w = (uint16_t)num; applied++;
+                r->match_min_w = clamp_u16(num);
             } else if (eq_ci_slice(k, kl, "match_max_w") && parse_u32_slice(v, vl, &num)) {
-                r->match_max_w = (uint16_t)num; applied++;
+                r->match_max_w = clamp_u16(num);
             } else if (eq_ci_slice(k, kl, "match_min_h") && parse_u32_slice(v, vl, &num)) {
-                r->match_min_h = (uint16_t)num; applied++;
+                r->match_min_h = clamp_u16(num);
             } else if (eq_ci_slice(k, kl, "match_max_h") && parse_u32_slice(v, vl, &num)) {
-                r->match_max_h = (uint16_t)num; applied++;
+                r->match_max_h = clamp_u16(num);
             } else if (eq_ci_slice(k, kl, "match_format")) {
-                r->match_format = parse_fmt_slice(v, vl); applied++;
+                r->match_format = parse_fmt_slice(v, vl);
             } else if (eq_ci_slice(k, kl, "match_msaa")) {
-                r->match_msaa = parse_msaa_slice(v, vl); applied++;
+                r->match_msaa = parse_msaa_slice(v, vl);
             } else if (eq_ci_slice(k, kl, "strip_msaa")) {
-                r->strip_msaa = parse_bool_slice(v, vl); applied++;
+                r->strip_msaa = parse_bool_slice(v, vl);
             } else if (eq_ci_slice(k, kl, "force_load_depth")) {
-                r->force_load_depth = parse_tristate_slice(v, vl); applied++;
+                r->force_load_depth = parse_tristate_slice(v, vl);
             } else if (eq_ci_slice(k, kl, "force_store_depth")) {
-                r->force_store_depth = parse_tristate_slice(v, vl); applied++;
+                r->force_store_depth = parse_tristate_slice(v, vl);
             } else if (eq_ci_slice(k, kl, "scale_percent") && parse_u32_slice(v, vl, &num)) {
-                r->scale_percent = (num > 100u) ? 100u : (uint8_t)num; applied++;
+                if (num == 0u)       r->scale_percent = 0u;
+                else if (num < 50u)  r->scale_percent = 50u;
+                else if (num > 100u) r->scale_percent = 100u;
+                else                 r->scale_percent = (uint8_t)num;
             } else if (eq_ci_slice(k, kl, "skip_pass")) {
-                r->skip_pass = parse_bool_slice(v, vl); applied++;
+                r->skip_pass = parse_bool_slice(v, vl);
+            } else {
+                matched_key = false;
+            }
+            if (matched_key) {
+                r->active = true;
+                applied++;
             }
         }
     }
     return applied;
 }
 
-void vtbdr_eval_pass(const VtbdrConfig *cfg, const VtbdrPassDesc *pass,
-                     VtbdrPassDecision *out) {
+void vtbdr_eval_pass_ex(const VtbdrConfig *cfg, const VtbdrPassDesc *pass,
+                        bool ignore_format, VtbdrPassDecision *out) {
     if (!out) return;
     mem_zero(out, sizeof(*out));
     out->rule_index = -1;
@@ -230,7 +246,7 @@ void vtbdr_eval_pass(const VtbdrConfig *cfg, const VtbdrPassDesc *pass,
         if (r->match_max_w > 0u && pass->width > r->match_max_w) continue;
         if (pass->height < r->match_min_h) continue;
         if (r->match_max_h > 0u && pass->height > r->match_max_h) continue;
-        if (r->match_format != VTBDR_FMT_ANY && pass->format != r->match_format) continue;
+        if (!ignore_format && r->match_format != VTBDR_FMT_ANY && pass->format != r->match_format) continue;
         if (r->match_msaa != VTBDR_MSAA_ANY && pass->msaa != r->match_msaa) continue;
 
         out->matched    = true;
@@ -238,11 +254,16 @@ void vtbdr_eval_pass(const VtbdrConfig *cfg, const VtbdrPassDesc *pass,
         if (r->strip_msaa) out->strip_msaa = true;
         if (r->force_load_depth != VTBDR_TRI_KEEP)  out->force_load_depth  = r->force_load_depth;
         if (r->force_store_depth != VTBDR_TRI_KEEP) out->force_store_depth = r->force_store_depth;
-        if (r->scale_percent >= 50u && r->scale_percent < 100u) {
+        if (r->scale_percent > 0u && r->scale_percent < 100u) {
             out->scaled_width  = vtbdr_scale_dim(pass->width, r->scale_percent);
             out->scaled_height = vtbdr_scale_dim(pass->height, r->scale_percent);
         }
         out->skip_pass = r->skip_pass;
         return;
     }
+}
+
+void vtbdr_eval_pass(const VtbdrConfig *cfg, const VtbdrPassDesc *pass,
+                     VtbdrPassDecision *out) {
+    vtbdr_eval_pass_ex(cfg, pass, false, out);
 }

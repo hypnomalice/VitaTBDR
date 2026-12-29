@@ -5,7 +5,6 @@ include("$ENV{VITASDK}/share/vita.cmake" REQUIRED)
 
 add_executable(vitatbdr_plugin
     src/main.c
-    "${CMAKE_CURRENT_SOURCE_DIR}/../src/vtbdr_config.c"
 )
 
 target_include_directories(vitatbdr_plugin PRIVATE
@@ -22,6 +21,7 @@ target_link_options(vitatbdr_plugin PRIVATE
 )
 
 target_link_libraries(vitatbdr_plugin PRIVATE
+    VitaTBDR::Config
     taihen_stub
     SceLibKernel_stub
     SceIofilemgr_stub

@@ -41,7 +41,7 @@ if(VITATBDR_HOST_ONLY)
     endif()
 else()
     target_compile_options(VitaTBDRConfig PRIVATE
-        -Wall -Wextra -Wno-unused-parameter
+        -Wall -Wextra -Wno-unused-parameter -fno-builtin
         -ffunction-sections -fdata-sections
         -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard
     )

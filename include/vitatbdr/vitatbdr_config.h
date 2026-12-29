@@ -101,6 +101,14 @@ uint16_t vtbdr_scale_dim(uint16_t dim, uint8_t scale_percent);
 void vtbdr_eval_pass(const VtbdrConfig *cfg, const VtbdrPassDesc *pass,
                      VtbdrPassDecision *out);
 
+/**
+ * Evaluate global + first matching `[pass_N]` rule when format may be unknown at
+ * render-target creation time (`ignore_format = true` allows format-constrained rules
+ * to match so RT dimensions stay in sync with color surface creation).
+ */
+void vtbdr_eval_pass_ex(const VtbdrConfig *cfg, const VtbdrPassDesc *pass,
+                        bool ignore_format, VtbdrPassDecision *out);
+
 #ifdef __cplusplus
 }
 #endif

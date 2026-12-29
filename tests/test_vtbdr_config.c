@@ -93,6 +93,31 @@ int main(void) {
     CHECK(vtbdr_align_tile_dim(544u) == 544u);
     CHECK(vtbdr_scale_dim(960u, 40u) == 480u); /* clamped to 50% */
 
+    /* 6. Regression: empty [pass_N] must NOT activate as wildcard; scale_percent 1..49 clamps to 50;
+     *    overflowing numeric values clamp instead of wrapping to 0; ignore_format matches at RT creation. */
+    VtbdrConfig cfg2;
+    vtbdr_config_defaults(&cfg2);
+    static const char kEdgeIni[] =
+        "[pass_0]\n"
+        "# empty section should stay inactive\n"
+        "[pass_1]\n"
+        "match_min_w = 900\n"
+        "match_max_w = 999999999999999\n"
+        "match_format = rgba8\n"
+        "scale_percent = 25\n";
+    vtbdr_config_parse_ini(&cfg2, kEdgeIni, strlen(kEdgeIni));
+    CHECK(!cfg2.rules[0].active);
+    CHECK(cfg2.rules[1].active);
+    CHECK(cfg2.rules[1].match_max_w == 65535u);
+    CHECK(cfg2.rules[1].scale_percent == 50u);
+
+    VtbdrPassDesc rt_pass = { 960u, 544u, VTBDR_FMT_ANY, VTBDR_MSAA_NONE };
+    vtbdr_eval_pass(&cfg2, &rt_pass, &dec);
+    CHECK(!dec.matched); /* strict format check does not match depth-only VTBDR_FMT_ANY */
+    vtbdr_eval_pass_ex(&cfg2, &rt_pass, true, &dec);
+    CHECK(dec.matched && dec.rule_index == 1);
+    CHECK(dec.scaled_width == 480u && dec.scaled_height == 272u);
+
     printf("[PASS] test_vtbdr_config (INI parser, pass rules, tile scaling, depth load/store overrides)\n");
     return 0;
 }
