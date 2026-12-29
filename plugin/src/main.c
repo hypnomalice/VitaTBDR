@@ -22,10 +22,15 @@
 #include <psp2/kernel/threadmgr.h>
 #include <taihen.h>
 
-#define VTBDR_MAX_HOOKS     9
-#define VTBDR_MAX_LOG_SIGS  48
-#define VTBDR_MAX_SURFS     64
-#define VTBDR_LOG_BUF_BYTES 4096u
+#define VTBDR_MAX_HOOKS           10
+#define VTBDR_MAX_LOG_SIGS        48
+#define VTBDR_SURF_CAP            256u  /* Power-of-2 lock-free surface table */
+#define VTBDR_SURF_MASK           (VTBDR_SURF_CAP - 1u)
+#define VTBDR_SURF_PROBE_MAX      32u
+#define VTBDR_DEPTH_CAP           64u   /* Power-of-2 lock-free depth-buffer tracker */
+#define VTBDR_DEPTH_MASK          (VTBDR_DEPTH_CAP - 1u)
+#define VTBDR_DEPTH_WARMUP_FRAMES 60u
+#define VTBDR_LOG_BUF_BYTES       4096u
 
 enum {
     HK_RT_MEMSIZE = 0,
@@ -36,14 +41,20 @@ enum {
     HK_BEGIN_SCENE,
     HK_END_SCENE,
     HK_DRAW,
+    HK_SET_FRAG_TEX,
     HK_WAIT_SETFB
 };
 
 typedef struct {
-    const void *ptr;
-    uint16_t    w, h;
-    uint8_t     msaa;
-} SurfDimRec;
+    uintptr_t key;
+    uint32_t  packed; /* [12:0]=w, [25:13]=h, [27:26]=msaa, [28]=valid */
+} SurfDimSlot;
+
+typedef struct {
+    uintptr_t depth_ptr;
+    uint32_t  first_frame;
+    uint32_t  sampled;
+} DepthTrackSlot;
 
 typedef struct {
     uint16_t w, h;
@@ -60,8 +71,9 @@ static tai_hook_ref_t     g_hk_ref[VTBDR_MAX_HOOKS];
 static SceKernelLwMutexWork g_lock;
 static bool                 g_lock_ready = false;
 
-static SurfDimRec g_surfs[VTBDR_MAX_SURFS];
-static uint32_t   g_surf_next = 0u;
+static SurfDimSlot    g_surfs[VTBDR_SURF_CAP];
+static DepthTrackSlot g_depths[VTBDR_DEPTH_CAP];
+static uint32_t       g_frame_count = 0u;
 
 static PassSig  g_seen[VTBDR_MAX_LOG_SIGS];
 static uint32_t g_seen_count = 0u;
@@ -84,40 +96,117 @@ static void lock_release(void) {
     if (g_lock_ready) sceKernelUnlockLwMutex(&g_lock, 1);
 }
 
+static inline uint32_t hash_ptr_u32(uintptr_t p) {
+    return ((uint32_t)(p >> 4) * 2654435761u);
+}
+
 static void track_surf_dim(const void *ptr, uint16_t w, uint16_t h, VtbdrMsaaKind msaa) {
     if (!ptr) return;
-    lock_acquire();
-    for (uint32_t i = 0; i < VTBDR_MAX_SURFS; ++i) {
-        if (g_surfs[i].ptr == ptr) {
-            g_surfs[i].w    = w;
-            g_surfs[i].h    = h;
-            g_surfs[i].msaa = (uint8_t)msaa;
-            lock_release();
+    uintptr_t key = (uintptr_t)ptr;
+    uint32_t packed = ((uint32_t)(w & 0x1FFFu))
+                    | (((uint32_t)(h & 0x1FFFu)) << 13)
+                    | (((uint32_t)((uint32_t)msaa & 3u)) << 26)
+                    | (1u << 28);
+    uint32_t base = (hash_ptr_u32(key) >> 24) & VTBDR_SURF_MASK;
+
+    for (uint32_t step = 0; step < VTBDR_SURF_PROBE_MAX; ++step) {
+        uint32_t idx = (base + step) & VTBDR_SURF_MASK;
+        uintptr_t cur = __atomic_load_n(&g_surfs[idx].key, __ATOMIC_ACQUIRE);
+        if (cur == key) {
+            __atomic_store_n(&g_surfs[idx].packed, packed, __ATOMIC_RELEASE);
             return;
         }
+        if (cur == 0u) {
+            uintptr_t expected = 0u;
+            if (__atomic_compare_exchange_n(&g_surfs[idx].key, &expected, key,
+                                            false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED) ||
+                expected == key) {
+                __atomic_store_n(&g_surfs[idx].packed, packed, __ATOMIC_RELEASE);
+                return;
+            }
+        }
     }
-    uint32_t slot = g_surf_next++ % VTBDR_MAX_SURFS;
-    g_surfs[slot].ptr  = ptr;
-    g_surfs[slot].w    = w;
-    g_surfs[slot].h    = h;
-    g_surfs[slot].msaa = (uint8_t)msaa;
-    lock_release();
+    /* Pathological churn fallback: replace home bucket atomically */
+    __atomic_store_n(&g_surfs[base].packed, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_surfs[base].key, key, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_surfs[base].packed, packed, __ATOMIC_RELEASE);
 }
 
 static bool lookup_surf_dim(const void *ptr, uint16_t *w, uint16_t *h, VtbdrMsaaKind *msaa) {
     if (!ptr) return false;
-    lock_acquire();
-    for (uint32_t i = 0; i < VTBDR_MAX_SURFS; ++i) {
-        if (g_surfs[i].ptr == ptr) {
-            if (w)    *w    = g_surfs[i].w;
-            if (h)    *h    = g_surfs[i].h;
-            if (msaa) *msaa = (VtbdrMsaaKind)g_surfs[i].msaa;
-            lock_release();
+    uintptr_t key = (uintptr_t)ptr;
+    uint32_t base = (hash_ptr_u32(key) >> 24) & VTBDR_SURF_MASK;
+
+    for (uint32_t step = 0; step < VTBDR_SURF_PROBE_MAX; ++step) {
+        uint32_t idx = (base + step) & VTBDR_SURF_MASK;
+        uintptr_t cur = __atomic_load_n(&g_surfs[idx].key, __ATOMIC_ACQUIRE);
+        if (cur == 0u) return false;
+        if (cur == key) {
+            uint32_t p = __atomic_load_n(&g_surfs[idx].packed, __ATOMIC_ACQUIRE);
+            if ((p & (1u << 28)) == 0u) return false;
+            if (w)    *w    = (uint16_t)(p & 0x1FFFu);
+            if (h)    *h    = (uint16_t)((p >> 13) & 0x1FFFu);
+            if (msaa) *msaa = (VtbdrMsaaKind)((p >> 26) & 3u);
             return true;
         }
     }
-    lock_release();
     return false;
+}
+
+static DepthTrackSlot *depth_track_get_or_insert(const void *depth_ptr) {
+    if (!depth_ptr) return NULL;
+    uintptr_t key = (uintptr_t)depth_ptr;
+    uint32_t base = (hash_ptr_u32(key) >> 26) & VTBDR_DEPTH_MASK;
+    uint32_t now_frame = __atomic_load_n(&g_frame_count, __ATOMIC_RELAXED);
+
+    for (uint32_t step = 0; step < VTBDR_DEPTH_CAP; ++step) {
+        uint32_t idx = (base + step) & VTBDR_DEPTH_MASK;
+        uintptr_t cur = __atomic_load_n(&g_depths[idx].depth_ptr, __ATOMIC_ACQUIRE);
+        if (cur == key) return &g_depths[idx];
+        if (cur == 0u) {
+            uintptr_t expected = 0u;
+            if (__atomic_compare_exchange_n(&g_depths[idx].depth_ptr, &expected, key,
+                                            false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                __atomic_store_n(&g_depths[idx].first_frame, now_frame, __ATOMIC_RELEASE);
+                return &g_depths[idx];
+            }
+            if (expected == key) return &g_depths[idx];
+        }
+    }
+    return NULL;
+}
+
+static void depth_track_mark_sampled(const void *tex_data_ptr) {
+    if (!tex_data_ptr) return;
+    uintptr_t key = (uintptr_t)tex_data_ptr;
+    uint32_t base = (hash_ptr_u32(key) >> 26) & VTBDR_DEPTH_MASK;
+    for (uint32_t step = 0; step < VTBDR_DEPTH_CAP; ++step) {
+        uint32_t idx = (base + step) & VTBDR_DEPTH_MASK;
+        uintptr_t cur = __atomic_load_n(&g_depths[idx].depth_ptr, __ATOMIC_ACQUIRE);
+        if (cur == 0u) return;
+        if (cur == key) {
+            __atomic_store_n(&g_depths[idx].sampled, 1u, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+}
+
+static bool is_f16_hdr_color_format(SceGxmColorFormat f) {
+    return f == SCE_GXM_COLOR_FORMAT_F16F16F16F16_ABGR ||
+           f == SCE_GXM_COLOR_FORMAT_F16F16F16F16_ARGB ||
+           f == SCE_GXM_COLOR_FORMAT_F16F16F16F16_RGBA ||
+           f == SCE_GXM_COLOR_FORMAT_F16F16F16F16_BGRA;
+}
+
+static SceGxmColorFormat downgrade_hdr_format(SceGxmColorFormat orig, VtbdrHdrDowngrade mode) {
+    if (mode == VTBDR_HDR_RGB565) return SCE_GXM_COLOR_FORMAT_U5U6U5_RGB;
+    switch (orig) {
+    case SCE_GXM_COLOR_FORMAT_F16F16F16F16_ARGB: return SCE_GXM_COLOR_FORMAT_U8U8U8U8_ARGB;
+    case SCE_GXM_COLOR_FORMAT_F16F16F16F16_RGBA: return SCE_GXM_COLOR_FORMAT_U8U8U8U8_RGBA;
+    case SCE_GXM_COLOR_FORMAT_F16F16F16F16_BGRA: return SCE_GXM_COLOR_FORMAT_U8U8U8U8_BGRA;
+    case SCE_GXM_COLOR_FORMAT_F16F16F16F16_ABGR:
+    default:                                     return SCE_GXM_COLOR_FORMAT_U8U8U8U8_ABGR;
+    }
 }
 
 static VtbdrMsaaKind map_msaa(SceGxmMultisampleMode m) {
@@ -351,6 +440,17 @@ static int hk_color_surf(SceGxmColorSurface *surface, SceGxmColorFormat colorFor
                             ? VTBDR_MSAA_2X : VTBDR_MSAA_NONE;
     VtbdrMsaaKind eff_mk = orig_mk;
     if (g_cfg.enabled) {
+        if (is_f16_hdr_color_format(colorFormat)) {
+            VtbdrPassDesc hpd = { (uint16_t)width, (uint16_t)height, VTBDR_FMT_FP16, orig_mk };
+            VtbdrPassDecision hdec;
+            vtbdr_eval_pass(&g_cfg, &hpd, &hdec);
+            if (hdec.downgrade_hdr_rt != VTBDR_HDR_KEEP) {
+                colorFormat = downgrade_hdr_format(colorFormat, hdec.downgrade_hdr_rt);
+                if (g_cfg.downgrade_hdr_rt != VTBDR_HDR_KEEP) {
+                    outputRegisterSize = SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT;
+                }
+            }
+        }
         uint16_t sw = (uint16_t)width;
         uint16_t sh = (uint16_t)height;
         eval_rt_surface_scale(sw, sh, orig_mk, &sw, &sh);
@@ -384,6 +484,9 @@ static int hk_depth_surf(SceGxmDepthStencilSurface *surface, SceGxmDepthStencilF
     int r = TAI_CONTINUE(int, g_hk_ref[HK_DEPTH_SURF], surface, fmt, surfaceType,
                          strideInSamples, depthData, stencilData);
     if (r == 0 && surface && g_cfg.enabled) {
+        if (g_cfg.auto_kill_unsampled_depth_store && depthData) {
+            depth_track_get_or_insert(depthData);
+        }
         if (g_cfg.kill_redundant_depth_load) {
             sceGxmDepthStencilSurfaceSetForceLoadMode(surface, SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
         }
@@ -398,9 +501,14 @@ static int hk_create_fp(SceGxmShaderPatcher *patcher, SceGxmShaderPatcherId prog
                         SceGxmOutputRegisterFormat outputFormat, SceGxmMultisampleMode msaa,
                         const SceGxmBlendInfo *blendInfo, const SceGxmProgram *vertexProgram,
                         SceGxmFragmentProgram **fragmentProgram) {
-    if (g_cfg.enabled && msaa != SCE_GXM_MULTISAMPLE_NONE &&
-        should_strip_msaa_for_mode(map_msaa(msaa))) {
-        msaa = SCE_GXM_MULTISAMPLE_NONE;
+    if (g_cfg.enabled) {
+        if (msaa != SCE_GXM_MULTISAMPLE_NONE && should_strip_msaa_for_mode(map_msaa(msaa))) {
+            msaa = SCE_GXM_MULTISAMPLE_NONE;
+        }
+        if (g_cfg.downgrade_hdr_rt != VTBDR_HDR_KEEP &&
+            outputFormat == SCE_GXM_OUTPUT_REGISTER_FORMAT_HALF4) {
+            outputFormat = SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4;
+        }
     }
     return TAI_CONTINUE(int, g_hk_ref[HK_CREATE_FP], patcher, programId, outputFormat,
                         msaa, blendInfo, vertexProgram, fragmentProgram);
@@ -441,18 +549,33 @@ static int hk_begin_scene(SceGxmContext *ctx, uint32_t flags,
         vtbdr_eval_pass(&g_cfg, &pd, &dec);
         record_pass_sig(&pd, &dec);
 
+        VtbdrTriState eff_store = dec.force_store_depth;
+        if (depthStencil && g_cfg.auto_kill_unsampled_depth_store &&
+            eff_store == VTBDR_TRI_KEEP && depthStencil->depthData) {
+            DepthTrackSlot *ds = depth_track_get_or_insert(depthStencil->depthData);
+            if (ds) {
+                uint32_t sampled = __atomic_load_n(&ds->sampled, __ATOMIC_ACQUIRE);
+                uint32_t first_f = __atomic_load_n(&ds->first_frame, __ATOMIC_ACQUIRE);
+                uint32_t cur_f   = __atomic_load_n(&g_frame_count, __ATOMIC_RELAXED);
+                if (!sampled && (cur_f - first_f) >= VTBDR_DEPTH_WARMUP_FRAMES &&
+                    sceGxmDepthStencilSurfaceGetForceStoreMode(depthStencil) == SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED) {
+                    eff_store = VTBDR_TRI_DISABLE;
+                }
+            }
+        }
+
         /* Never mutate caller's const SceGxmDepthStencilSurface in place; modify a stack copy */
         if (depthStencil && (dec.force_load_depth != VTBDR_TRI_KEEP ||
-                             dec.force_store_depth != VTBDR_TRI_KEEP)) {
+                             eff_store != VTBDR_TRI_KEEP)) {
             ds_local = *depthStencil;
             if (dec.force_load_depth == VTBDR_TRI_DISABLE) {
                 sceGxmDepthStencilSurfaceSetForceLoadMode(&ds_local, SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
             } else if (dec.force_load_depth == VTBDR_TRI_ENABLE) {
                 sceGxmDepthStencilSurfaceSetForceLoadMode(&ds_local, SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED);
             }
-            if (dec.force_store_depth == VTBDR_TRI_DISABLE) {
+            if (eff_store == VTBDR_TRI_DISABLE) {
                 sceGxmDepthStencilSurfaceSetForceStoreMode(&ds_local, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_DISABLED);
-            } else if (dec.force_store_depth == VTBDR_TRI_ENABLE) {
+            } else if (eff_store == VTBDR_TRI_ENABLE) {
                 sceGxmDepthStencilSurfaceSetForceStoreMode(&ds_local, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED);
             }
             ds_arg = &ds_local;
@@ -461,6 +584,14 @@ static int hk_begin_scene(SceGxmContext *ctx, uint32_t flags,
     }
     return TAI_CONTINUE(int, g_hk_ref[HK_BEGIN_SCENE], ctx, flags, rt, validRegion,
                         vertexSyncObject, fragmentSyncObject, colorSurface, ds_arg);
+}
+
+static int hk_set_frag_tex(SceGxmContext *ctx, unsigned int texIndex, const SceGxmTexture *texture) {
+    if (texture) {
+        void *data = sceGxmTextureGetData(texture);
+        if (data) depth_track_mark_sampled(data);
+    }
+    return TAI_CONTINUE(int, g_hk_ref[HK_SET_FRAG_TEX], ctx, texIndex, texture);
 }
 
 static int hk_draw(SceGxmContext *ctx, SceGxmPrimitiveType primType, SceGxmIndexFormat indexType,
@@ -477,6 +608,7 @@ static int hk_end_scene(SceGxmContext *ctx, const SceGxmNotification *vNotify,
 
 static int hk_wait_setfb(void) {
     int r = TAI_CONTINUE(int, g_hk_ref[HK_WAIT_SETFB]);
+    __atomic_fetch_add(&g_frame_count, 1u, __ATOMIC_RELAXED);
     if (g_cfg.enabled) {
         if (g_cfg.target_fps > 0u && g_cfg.target_fps < 60u) {
             uint64_t target_us = 1000000ull / (uint64_t)g_cfg.target_fps;
@@ -546,7 +678,12 @@ int module_start(SceSize argc, const void *args) {
     add_hk(HK_CREATE_FP,   0x4ed2e49d, hk_create_fp);
     add_hk(HK_BEGIN_SCENE, 0x8734ff4e, hk_begin_scene);
     add_hk(HK_END_SCENE,   0xfe300e2f, hk_end_scene);
-    add_hk(HK_DRAW,        0xbc059afc, hk_draw);
+    if (vtbdr_config_needs_draw_hook(&g_cfg)) {
+        add_hk(HK_DRAW,    0xbc059afc, hk_draw);
+    }
+    if (g_cfg.enabled && g_cfg.auto_kill_unsampled_depth_store) {
+        add_hk(HK_SET_FRAG_TEX, 0x29c34df5, hk_set_frag_tex);
+    }
     add_hk(HK_WAIT_SETFB,  0x814c90af, hk_wait_setfb);
     return SCE_KERNEL_START_SUCCESS;
 }

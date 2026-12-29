@@ -117,7 +117,33 @@ int main(void) {
     vtbdr_eval_pass_ex(&cfg2, &rt_pass, true, &dec);
     CHECK(dec.matched && dec.rule_index == 1);
     CHECK(dec.scaled_width == 480u && dec.scaled_height == 272u);
+    CHECK(!vtbdr_config_needs_draw_hook(&cfg2));
+    CHECK(vtbdr_config_needs_draw_hook(&cfg));
 
-    printf("[PASS] test_vtbdr_config (INI parser, pass rules, tile scaling, depth load/store overrides)\n");
+    /* 7. Wave 2A: auto_kill_unsampled_depth_store + global & per-pass downgrade_hdr_rt */
+    VtbdrConfig cfg3;
+    vtbdr_config_defaults(&cfg3);
+    static const char kWave2AIni[] =
+        "[general]\n"
+        "auto_kill_unsampled_depth_store = true\n"
+        "downgrade_hdr_rt = rgba8\n"
+        "[pass_0]\n"
+        "match_format = fp16\n"
+        "match_max_w = 480\n"
+        "downgrade_hdr_rt = rgb565\n";
+    CHECK(vtbdr_config_parse_ini(&cfg3, kWave2AIni, strlen(kWave2AIni)) >= 5u);
+    CHECK(cfg3.auto_kill_unsampled_depth_store);
+    CHECK(cfg3.downgrade_hdr_rt == VTBDR_HDR_RGBA8);
+    CHECK(!vtbdr_config_needs_draw_hook(&cfg3));
+
+    VtbdrPassDesc hdr_half = { 480u, 272u, VTBDR_FMT_FP16, VTBDR_MSAA_NONE };
+    vtbdr_eval_pass(&cfg3, &hdr_half, &dec);
+    CHECK(dec.matched && dec.downgrade_hdr_rt == VTBDR_HDR_RGB565);
+
+    VtbdrPassDesc hdr_full = { 960u, 544u, VTBDR_FMT_FP16, VTBDR_MSAA_NONE };
+    vtbdr_eval_pass(&cfg3, &hdr_full, &dec);
+    CHECK(!dec.matched && dec.downgrade_hdr_rt == VTBDR_HDR_RGBA8);
+
+    printf("[PASS] test_vtbdr_config (INI parser, pass rules, tile scaling, depth load/store, Wave 2A HDR & auto-depth)\n");
     return 0;
 }

@@ -75,6 +75,18 @@ static VtbdrMsaaKind parse_msaa_slice(const char *s, size_t len) {
     return VTBDR_MSAA_ANY;
 }
 
+static VtbdrHdrDowngrade parse_hdr_downgrade_slice(const char *s, size_t len) {
+    if (eq_ci_slice(s, len, "rgb565") || eq_ci_slice(s, len, "u5u6u5") || eq_ci_slice(s, len, "16")) {
+        return VTBDR_HDR_RGB565;
+    }
+    if (eq_ci_slice(s, len, "rgba8") || eq_ci_slice(s, len, "u8u8u8u8") ||
+        eq_ci_slice(s, len, "32") || eq_ci_slice(s, len, "1") ||
+        eq_ci_slice(s, len, "true") || eq_ci_slice(s, len, "yes") || eq_ci_slice(s, len, "on")) {
+        return VTBDR_HDR_RGBA8;
+    }
+    return VTBDR_HDR_KEEP;
+}
+
 void vtbdr_config_defaults(VtbdrConfig *cfg) {
     if (!cfg) return;
     mem_zero(cfg, sizeof(*cfg));
@@ -178,6 +190,12 @@ uint32_t vtbdr_config_parse_ini(VtbdrConfig *cfg, const char *text, size_t len) 
             } else if (eq_ci_slice(k, kl, "kill_redundant_depth_store")) {
                 cfg->kill_redundant_depth_store = parse_bool_slice(v, vl);
                 applied++;
+            } else if (eq_ci_slice(k, kl, "auto_kill_unsampled_depth_store")) {
+                cfg->auto_kill_unsampled_depth_store = parse_bool_slice(v, vl);
+                applied++;
+            } else if (eq_ci_slice(k, kl, "downgrade_hdr_rt")) {
+                cfg->downgrade_hdr_rt = parse_hdr_downgrade_slice(v, vl);
+                applied++;
             } else if (eq_ci_slice(k, kl, "log_passes")) {
                 cfg->log_passes = parse_bool_slice(v, vl);
                 applied++;
@@ -210,6 +228,8 @@ uint32_t vtbdr_config_parse_ini(VtbdrConfig *cfg, const char *text, size_t len) 
                 else                 r->scale_percent = (uint8_t)num;
             } else if (eq_ci_slice(k, kl, "skip_pass")) {
                 r->skip_pass = parse_bool_slice(v, vl);
+            } else if (eq_ci_slice(k, kl, "downgrade_hdr_rt")) {
+                r->downgrade_hdr_rt = parse_hdr_downgrade_slice(v, vl);
             } else {
                 matched_key = false;
             }
@@ -235,6 +255,7 @@ void vtbdr_eval_pass_ex(const VtbdrConfig *cfg, const VtbdrPassDesc *pass,
 
     /* Apply global defaults first */
     out->strip_msaa = cfg->force_strip_msaa;
+    out->downgrade_hdr_rt = cfg->downgrade_hdr_rt;
     if (cfg->kill_redundant_depth_load)  out->force_load_depth  = VTBDR_TRI_DISABLE;
     if (cfg->kill_redundant_depth_store) out->force_store_depth = VTBDR_TRI_DISABLE;
 
@@ -254,6 +275,7 @@ void vtbdr_eval_pass_ex(const VtbdrConfig *cfg, const VtbdrPassDesc *pass,
         if (r->strip_msaa) out->strip_msaa = true;
         if (r->force_load_depth != VTBDR_TRI_KEEP)  out->force_load_depth  = r->force_load_depth;
         if (r->force_store_depth != VTBDR_TRI_KEEP) out->force_store_depth = r->force_store_depth;
+        if (r->downgrade_hdr_rt != VTBDR_HDR_KEEP)  out->downgrade_hdr_rt  = r->downgrade_hdr_rt;
         if (r->scale_percent > 0u && r->scale_percent < 100u) {
             out->scaled_width  = vtbdr_scale_dim(pass->width, r->scale_percent);
             out->scaled_height = vtbdr_scale_dim(pass->height, r->scale_percent);
@@ -266,4 +288,12 @@ void vtbdr_eval_pass_ex(const VtbdrConfig *cfg, const VtbdrPassDesc *pass,
 void vtbdr_eval_pass(const VtbdrConfig *cfg, const VtbdrPassDesc *pass,
                      VtbdrPassDecision *out) {
     vtbdr_eval_pass_ex(cfg, pass, false, out);
+}
+
+bool vtbdr_config_needs_draw_hook(const VtbdrConfig *cfg) {
+    if (!cfg || !cfg->enabled) return false;
+    for (uint32_t i = 0; i < VTBDR_MAX_PASS_RULES; ++i) {
+        if (cfg->rules[i].active && cfg->rules[i].skip_pass) return true;
+    }
+    return false;
 }

@@ -36,31 +36,40 @@ typedef enum {
     VTBDR_MSAA_4X   = 3
 } VtbdrMsaaKind;
 
-typedef struct {
-    bool            active;
-    uint16_t        match_min_w;
-    uint16_t        match_max_w;   /* 0 = unbounded */
-    uint16_t        match_min_h;
-    uint16_t        match_max_h;   /* 0 = unbounded */
-    VtbdrFormatKind match_format;
-    VtbdrMsaaKind   match_msaa;
+typedef enum {
+    VTBDR_HDR_KEEP   = 0,
+    VTBDR_HDR_RGBA8  = 1, /* Downgrade F16F16F16F16 -> U8U8U8U8_ABGR (32-bit) */
+    VTBDR_HDR_RGB565 = 2  /* Downgrade F16F16F16F16 -> U5U6U5_RGB (16-bit) */
+} VtbdrHdrDowngrade;
 
-    bool            strip_msaa;
-    VtbdrTriState   force_load_depth;
-    VtbdrTriState   force_store_depth;
-    uint8_t         scale_percent; /* 0 or 100 = unscaled; 50..99 = downscale */
-    bool            skip_pass;
+typedef struct {
+    bool              active;
+    uint16_t          match_min_w;
+    uint16_t          match_max_w;   /* 0 = unbounded */
+    uint16_t          match_min_h;
+    uint16_t          match_max_h;   /* 0 = unbounded */
+    VtbdrFormatKind   match_format;
+    VtbdrMsaaKind     match_msaa;
+
+    bool              strip_msaa;
+    VtbdrTriState     force_load_depth;
+    VtbdrTriState     force_store_depth;
+    uint8_t           scale_percent; /* 0 or 100 = unscaled; 50..99 = downscale */
+    bool              skip_pass;
+    VtbdrHdrDowngrade downgrade_hdr_rt;
 } VtbdrPassRule;
 
 typedef struct {
-    bool          enabled;
-    uint16_t      target_fps;                /* 0 = untouched, 30 = double-vblank pace, 60 = native */
-    bool          force_strip_msaa;          /* Global MSAA -> NONE */
-    bool          halve_df32_depth_stride;   /* Halve redundant full-stride DF32 depth */
-    bool          kill_redundant_depth_load; /* Disable FORCE_LOAD_ENABLED on depth */
-    bool          kill_redundant_depth_store;/* Disable FORCE_STORE_ENABLED on depth */
-    bool          log_passes;                /* Emit unique pass table to <TITLEID>_passes.log */
-    VtbdrPassRule rules[VTBDR_MAX_PASS_RULES];
+    bool              enabled;
+    uint16_t          target_fps;                /* 0 = untouched, 30 = double-vblank pace, 60 = native */
+    bool              force_strip_msaa;          /* Global MSAA -> NONE */
+    bool              halve_df32_depth_stride;   /* Halve redundant full-stride DF32 depth */
+    bool              kill_redundant_depth_load; /* Disable FORCE_LOAD_ENABLED on depth */
+    bool              kill_redundant_depth_store;/* Disable FORCE_STORE_ENABLED on depth */
+    bool              auto_kill_unsampled_depth_store; /* Auto-disable depth store if never sampled as texture */
+    VtbdrHdrDowngrade downgrade_hdr_rt;          /* Global F16F16F16F16 RT downgrade policy */
+    bool              log_passes;                /* Emit unique pass table to <TITLEID>_passes.log */
+    VtbdrPassRule     rules[VTBDR_MAX_PASS_RULES];
 } VtbdrConfig;
 
 typedef struct {
@@ -71,14 +80,15 @@ typedef struct {
 } VtbdrPassDesc;
 
 typedef struct {
-    bool          matched;
-    int           rule_index;         /* -1 if only global overrides applied */
-    bool          strip_msaa;
-    VtbdrTriState force_load_depth;
-    VtbdrTriState force_store_depth;
-    uint16_t      scaled_width;
-    uint16_t      scaled_height;
-    bool          skip_pass;
+    bool              matched;
+    int               rule_index;         /* -1 if only global overrides applied */
+    bool              strip_msaa;
+    VtbdrTriState     force_load_depth;
+    VtbdrTriState     force_store_depth;
+    uint16_t          scaled_width;
+    uint16_t          scaled_height;
+    bool              skip_pass;
+    VtbdrHdrDowngrade downgrade_hdr_rt;
 } VtbdrPassDecision;
 
 /** Populate `cfg` with safe pass-through defaults (enabled=true, no destructive overrides). */
@@ -108,6 +118,9 @@ void vtbdr_eval_pass(const VtbdrConfig *cfg, const VtbdrPassDesc *pass,
  */
 void vtbdr_eval_pass_ex(const VtbdrConfig *cfg, const VtbdrPassDesc *pass,
                         bool ignore_format, VtbdrPassDecision *out);
+
+/** Return true iff `cfg` is enabled and at least one active rule sets `skip_pass = true`. */
+bool vtbdr_config_needs_draw_hook(const VtbdrConfig *cfg);
 
 #ifdef __cplusplus
 }
